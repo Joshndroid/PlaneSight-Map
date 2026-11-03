@@ -1,7 +1,7 @@
 /**
  * PlaneSight Map Card — Live ADS-B radar for Home Assistant
  *
- * Renders a clean OpenStreetMap-based radar view of aircraft seen by your
+ * Renders a clean radar view on Home Assistant's own basemap of aircraft seen by your
  * ultrafeeder / tar1090 instance.  Plane icons are rotated to their heading
  * and colour-coded by altitude.  No sidebar, no toolbars — just the map.
  *
@@ -11,7 +11,7 @@
  *   url: "http://192.168.1.50:8080"    # tar1090 base URL
  *   height: 450                         # map height in px  (default 450)
  *   poll_interval: 5                    # refresh seconds   (default 5)
- *   dark_tiles: true                    # dark CartoDB tiles (default true)
+ *   dark_tiles: true                    # dark HA basemap style (default true)
  *   range_rings: true                   # draw range rings   (default true)
  *   range_ring_distances: [50,100,200]  # distances in nm   (default [50,100,150,200])
  *   auto_fit: false                     # auto-zoom to all planes (default false)
@@ -26,7 +26,48 @@ const LEAFLET_VERSION = "1.9.4";
 const LEAFLET_JS  = `https://unpkg.com/leaflet@${LEAFLET_VERSION}/dist/leaflet.js`;
 const LEAFLET_CSS = `https://unpkg.com/leaflet@${LEAFLET_VERSION}/dist/leaflet.css`;
 
+// Home Assistant's own basemap: core proxies OSM tiles at /api/map_tiles behind a
+// websocket-issued token, and ships the vector styles at /static/map/*.json.
+const MAPLIBRE_VERSION = "5.6.0";
+const MAPLIBRE_JS  = `https://unpkg.com/maplibre-gl@${MAPLIBRE_VERSION}/dist/maplibre-gl.js`;
+const MAPLIBRE_CSS = `https://unpkg.com/maplibre-gl@${MAPLIBRE_VERSION}/dist/maplibre-gl.css`;
+const MAPLIBRE_LEAFLET_JS =
+  "https://unpkg.com/@maplibre/maplibre-gl-leaflet@0.1.3/leaflet-maplibre-gl.js";
+const HA_TILES_PATH = "/api/map_tiles";
+const HA_TILES_TOKEN_REFRESH_MS = 20 * 60 * 1000; // core rotates every 30 min
+const HA_RASTER_DARK_FILTER =
+  "invert(0.9) hue-rotate(170deg) brightness(1.5) contrast(1.2) saturate(0.3)";
+
 let _leafletPromise = null;
+let _maplibrePromise = null;
+
+function loadScript(src) {
+  return new Promise((resolve, reject) => {
+    const s = document.createElement("script");
+    s.src     = src;
+    s.onload  = resolve;
+    s.onerror = reject;
+    document.head.appendChild(s);
+  });
+}
+
+function loadMapLibre() {
+  _maplibrePromise ??= (async () => {
+    if (!window.maplibregl) await loadScript(MAPLIBRE_JS);
+    if (!window.L.maplibreGL) await loadScript(MAPLIBRE_LEAFLET_JS);
+  })().catch((e) => { _maplibrePromise = null; throw e; });
+  return _maplibrePromise;
+}
+
+function supportsWebGL2() {
+  try {
+    const ctx = document.createElement("canvas").getContext("webgl2");
+    ctx?.getExtension("WEBGL_lose_context")?.loseContext();
+    return Boolean(ctx);
+  } catch {
+    return false;
+  }
+}
 
 async function loadLeaflet() {
   if (_leafletPromise) return _leafletPromise;
@@ -42,15 +83,7 @@ async function loadLeaflet() {
     }
 
     // ── JS into document head ────────────────────────────────────────────
-    if (!window.L) {
-      await new Promise((resolve, reject) => {
-        const s = document.createElement("script");
-        s.src     = LEAFLET_JS;
-        s.onload  = resolve;
-        s.onerror = reject;
-        document.head.appendChild(s);
-      });
-    }
+    if (!window.L) await loadScript(LEAFLET_JS);
 
     // Fix for broken default marker images (we use divIcon, but silence errors)
     if (window.L) {
@@ -458,6 +491,9 @@ class PlaneSightMapCard extends HTMLElement {
       clearTimeout(this._popupCloseResetTimer);
       this._popupCloseResetTimer = null;
     }
+    clearInterval(this._tilesTokenTimer);
+    this._tilesTokenTimer = null;
+    this._rasterLayer = null;
     if (this._map) {
       this._map.remove();
       this._map = null;
@@ -541,6 +577,83 @@ class PlaneSightMapCard extends HTMLElement {
     }
   }
 
+  _haOrigin() {
+    return (this._hass?.auth?.data?.hassUrl || location.origin).replace(/\/+$/, "");
+  }
+
+  async _fetchTilesToken() {
+    const { token } = await this._hass.connection.sendMessagePromise({
+      type: "map_tiles/access_token",
+    });
+    this._tilesToken = token;
+    if (this._rasterLayer) this._rasterLayer.options.token = token;
+  }
+
+  /** Same basemap as HA's own map card: vector style, raster proxy fallback,
+   *  and the old public tiles for HA versions without the map_tiles proxy. */
+  async _addBaseLayer(map, dark) {
+    const L = window.L;
+    try {
+      if (!this._hass?.connection) throw new Error("no hass connection");
+      await this._fetchTilesToken();
+    } catch {
+      if (this._map !== map) return;
+      L.tileLayer(dark
+        ? "https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png"
+        : "https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png",
+      { maxZoom: 19, crossOrigin: true }).addTo(map);
+      return;
+    }
+    if (this._map !== map) return;
+    clearInterval(this._tilesTokenTimer);
+    this._tilesTokenTimer = setInterval(
+      () => this._fetchTilesToken().catch(() => {}), HA_TILES_TOKEN_REFRESH_MS);
+
+    const origin = this._haOrigin();
+    try {
+      if (!supportsWebGL2()) throw new Error("no WebGL2");
+      const [style, css] = await Promise.all([
+        fetch(`${origin}/static/map/${dark ? "dark" : "light"}.json`).then((r) => {
+          if (!r.ok) throw new Error(`style ${r.status}`);
+          return r.json();
+        }),
+        fetch(MAPLIBRE_CSS).then((r) => r.text()),
+        loadMapLibre(),
+      ]);
+      if (this._map !== map) return;
+      if (!this.shadowRoot.getElementById("maplibre-shadow")) {
+        const el = document.createElement("style");
+        el.id = "maplibre-shadow";
+        el.textContent = css;
+        this.shadowRoot.insertBefore(el, this.shadowRoot.firstChild);
+      }
+      // MapLibre rejects a relative sprite URL.
+      if (typeof style.sprite === "string") style.sprite = new URL(style.sprite, origin).href;
+      else if (Array.isArray(style.sprite)) {
+        style.sprite = style.sprite.map((sp) => ({ ...sp, url: new URL(sp.url, origin).href }));
+      }
+      L.maplibreGL({
+        style,
+        attributionControl: false,
+        // Absolute (the worker can't resolve relative), with the token on proxy paths.
+        transformRequest: (url) => {
+          const u = new URL(url, origin);
+          if (u.pathname.startsWith(`${HA_TILES_PATH}/`)) u.searchParams.set("token", this._tilesToken);
+          return { url: u.href };
+        },
+      }).addTo(map);
+    } catch (e) {
+      if (this._map !== map) return;
+      console.warn("PlaneSight map: vector basemap unavailable, using raster", e);
+      // HA's raster fallback has no dark variant; HA inverts it in CSS too.
+      if (dark) map.getPane("tilePane").style.filter = HA_RASTER_DARK_FILTER;
+      this._rasterLayer = L.tileLayer(
+        `${origin}${HA_TILES_PATH}/raster/{z}/{x}/{y}.png?token={token}`,
+        { maxZoom: 20, maxNativeZoom: 19, token: this._tilesToken },
+      ).addTo(map);
+    }
+  }
+
   _initMap() {
     const container = this.shadowRoot.getElementById("ps-map");
     if (!container || !window.L) return;
@@ -558,15 +671,8 @@ class PlaneSightMapCard extends HTMLElement {
       preferCanvas:       true,
     });
 
-    // ── Tile layer ────────────────────────────────────────────────────
-    const tileUrl = dark
-      ? "https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png"
-      : "https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png";
-
-    window.L.tileLayer(tileUrl, {
-      maxZoom:     19,
-      crossOrigin: true,
-    }).addTo(this._map);
+    // ── Base layer (async; planes draw on top whenever it lands) ─────────
+    this._addBaseLayer(this._map, dark);
 
     // Default view — will be re-centred to HA home, then receiver when known.
     this._map.setView([0, 0], 5);
