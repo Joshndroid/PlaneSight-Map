@@ -11,7 +11,7 @@
  *   url: "http://192.168.1.50:8080"    # tar1090 base URL
  *   height: 450                         # map height in px  (default 450)
  *   poll_interval: 5                    # refresh seconds   (default 5)
- *   dark_tiles: true                    # dark HA basemap style (default true)
+ *   dark_tiles: true                    # force dark/light basemap (default: follow HA theme)
  *   range_rings: true                   # draw range rings   (default true)
  *   range_ring_distances: [50,100,200]  # distances in nm   (default [50,100,150,200])
  *   auto_fit: false                     # auto-zoom to all planes (default false)
@@ -35,6 +35,9 @@ const MAPLIBRE_LEAFLET_JS =
   "https://unpkg.com/@maplibre/maplibre-gl-leaflet@0.1.3/leaflet-maplibre-gl.js";
 const HA_TILES_PATH = "/api/map_tiles";
 const HA_TILES_TOKEN_REFRESH_MS = 20 * 60 * 1000; // core rotates every 30 min
+const HA_TILES_RECOVERY_THROTTLE_MS = 30 * 1000;
+const OSM_ATTRIBUTION =
+  '&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a>';
 const HA_RASTER_DARK_FILTER =
   "invert(0.9) hue-rotate(170deg) brightness(1.5) contrast(1.2) saturate(0.3)";
 
@@ -408,7 +411,6 @@ class PlaneSightMapCard extends HTMLElement {
     return {
       url: "http://192.168.1.1:8080",
       height: 450,
-      dark_tiles: true,
       range_rings: true,
     };
   }
@@ -436,6 +438,9 @@ class PlaneSightMapCard extends HTMLElement {
 
   set hass(hass) {
     this._hass = hass;
+    if (this._map && this._baseDark !== undefined && this._wantDark() !== this._baseDark) {
+      this._addBaseLayer();
+    }
     if (this._mapReady) {
       this._setHomeDefaultView();
     }
@@ -493,7 +498,10 @@ class PlaneSightMapCard extends HTMLElement {
     }
     clearInterval(this._tilesTokenTimer);
     this._tilesTokenTimer = null;
+    this._baseLayer = null;
     this._rasterLayer = null;
+    this._baseDark = undefined;
+    this._baseGen = (this._baseGen || 0) + 1;
     if (this._map) {
       this._map.remove();
       this._map = null;
@@ -586,27 +594,51 @@ class PlaneSightMapCard extends HTMLElement {
       type: "map_tiles/access_token",
     });
     this._tilesToken = token;
-    if (this._rasterLayer) this._rasterLayer.options.token = token;
+    // Leaflet substitutes {token} per request, so later raster tiles pick it up.
+    if (this._baseLayer === this._rasterLayer && this._rasterLayer) {
+      this._rasterLayer.options.token = token;
+    }
+  }
+
+  _wantDark() {
+    const forced = this._config.dark_tiles;
+    return typeof forced === "boolean" ? forced : this._hass?.themes?.darkMode !== false;
   }
 
   /** Same basemap as HA's own map card: vector style, raster proxy fallback,
-   *  and the old public tiles for HA versions without the map_tiles proxy. */
-  async _addBaseLayer(map, dark) {
+   *  and the old public tiles for HA versions without the map_tiles proxy.
+   *  Safe to call again: replaces whatever base layer is there. */
+  async _addBaseLayer() {
     const L = window.L;
-    try {
-      if (!this._hass?.connection) throw new Error("no hass connection");
-      await this._fetchTilesToken();
-    } catch {
-      if (this._map !== map) return;
-      L.tileLayer(dark
-        ? "https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png"
-        : "https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png",
-      { maxZoom: 19, crossOrigin: true }).addTo(map);
-      return;
+    const map = this._map;
+    const gen = this._baseGen = (this._baseGen || 0) + 1;
+    const dark = this._baseDark = this._wantDark();
+    const current = () => this._map === map && this._baseGen === gen;
+    const setLayer = (layer) => {
+      this._baseLayer?.remove();
+      map.getPane("tilePane").style.filter = "";
+      this._baseLayer = layer.addTo(map);
+    };
+
+    if (!this._tilesToken) {
+      try {
+        if (!this._hass?.connection) throw new Error("no hass connection");
+        await this._fetchTilesToken();
+      } catch {
+        if (!current()) return;
+        setLayer(L.tileLayer(dark
+          ? "https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png"
+          : "https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png",
+        {
+          maxZoom: 19,
+          crossOrigin: true,
+          attribution: dark ? `${OSM_ATTRIBUTION} &copy; <a href="https://carto.com/attributions" target="_blank" rel="noopener">CARTO</a>` : OSM_ATTRIBUTION,
+        }));
+        return;
+      }
+      if (!current()) return;
     }
-    if (this._map !== map) return;
-    clearInterval(this._tilesTokenTimer);
-    this._tilesTokenTimer = setInterval(
+    this._tilesTokenTimer ??= setInterval(
       () => this._fetchTilesToken().catch(() => {}), HA_TILES_TOKEN_REFRESH_MS);
 
     const origin = this._haOrigin();
@@ -620,7 +652,7 @@ class PlaneSightMapCard extends HTMLElement {
         fetch(MAPLIBRE_CSS).then((r) => r.text()),
         loadMapLibre(),
       ]);
-      if (this._map !== map) return;
+      if (!current()) return;
       if (!this.shadowRoot.getElementById("maplibre-shadow")) {
         const el = document.createElement("style");
         el.id = "maplibre-shadow";
@@ -632,7 +664,7 @@ class PlaneSightMapCard extends HTMLElement {
       else if (Array.isArray(style.sprite)) {
         style.sprite = style.sprite.map((sp) => ({ ...sp, url: new URL(sp.url, origin).href }));
       }
-      L.maplibreGL({
+      const layer = L.maplibreGL({
         style,
         attributionControl: false,
         // Absolute (the worker can't resolve relative), with the token on proxy paths.
@@ -641,17 +673,43 @@ class PlaneSightMapCard extends HTMLElement {
           if (u.pathname.startsWith(`${HA_TILES_PATH}/`)) u.searchParams.set("token", this._tilesToken);
           return { url: u.href };
         },
-      }).addTo(map);
+      });
+      // The plugin only reads attribution from MapLibre's own control, which we keep off.
+      layer.getAttribution = () => OSM_ATTRIBUTION;
+      setLayer(layer);
+      // 403 = stale token, 404 = proxy not registered yet after a restart, none = network.
+      layer.getMaplibreMap().on("error", (ev) => {
+        const status = ev.error?.status;
+        if (status === undefined || status === 403 || status === 404) this._recoverBaseLayer();
+      });
     } catch (e) {
-      if (this._map !== map) return;
+      if (!current()) return;
       console.warn("PlaneSight map: vector basemap unavailable, using raster", e);
+      const layer = L.tileLayer(
+        `${origin}${HA_TILES_PATH}/raster/{z}/{x}/{y}.png?token={token}`,
+        { maxZoom: 20, maxNativeZoom: 19, token: this._tilesToken, attribution: OSM_ATTRIBUTION },
+      );
+      setLayer(layer);
       // HA's raster fallback has no dark variant; HA inverts it in CSS too.
       if (dark) map.getPane("tilePane").style.filter = HA_RASTER_DARK_FILTER;
-      this._rasterLayer = L.tileLayer(
-        `${origin}${HA_TILES_PATH}/raster/{z}/{x}/{y}.png?token={token}`,
-        { maxZoom: 20, maxNativeZoom: 19, token: this._tilesToken },
-      ).addTo(map);
+      this._rasterLayer = layer;
+      layer.on("tileerror", () => this._recoverBaseLayer());
     }
+  }
+
+  /** A refused tile usually means the token went stale (e.g. HA restarted).
+   *  Get a new one and rebuild; skipped if the token didn't change, so a
+   *  tile that is simply missing can't cause a reload loop. */
+  async _recoverBaseLayer() {
+    if (Date.now() - (this._lastTilesRecovery || 0) < HA_TILES_RECOVERY_THROTTLE_MS) return;
+    this._lastTilesRecovery = Date.now();
+    const before = this._tilesToken;
+    try {
+      await this._fetchTilesToken();
+    } catch {
+      return;
+    }
+    if (this._map && this._tilesToken !== before) this._addBaseLayer();
   }
 
   _initMap() {
@@ -663,16 +721,17 @@ class PlaneSightMapCard extends HTMLElement {
     }
 
     const showControls = this._config.show_controls === true;
-    const dark         = this._config.dark_tiles !== false; // default dark
 
     this._map = window.L.map(container, {
       zoomControl:        showControls,
       attributionControl: false,
       preferCanvas:       true,
     });
+    // OSM's licence requires visible credit; shown without the Leaflet prefix.
+    window.L.control.attribution({ prefix: false }).addTo(this._map);
 
     // ── Base layer (async; planes draw on top whenever it lands) ─────────
-    this._addBaseLayer(this._map, dark);
+    this._addBaseLayer();
 
     // Default view — will be re-centred to HA home, then receiver when known.
     this._map.setView([0, 0], 5);

@@ -35,4 +35,25 @@ feed provides one. Set `default_zoom` to override the initial zoom level.
 Aircraft markers use different silhouettes for common type-code families such
 as single-prop aircraft, twin-props, helicopters, jets, and larger airliners.
 
+## Background map
+
+The card uses the same background map as Home Assistant's built-in map card:
+HA's vector map style, served through HA's own tile proxy (`/api/map_tiles`).
+It falls back automatically:
+
+1. **HA vector map**: needs a browser with WebGL2.
+2. **HA raster map**: used when WebGL2 or the vector map is unavailable.
+3. **Public CartoDB / OpenStreetMap tiles**: used on HA versions that don't
+   have the tile proxy yet.
+
+The map follows your HA light/dark theme. To force one or the other:
+
+```yaml
+type: custom:planesight-card-map
+entity: sensor.planesight_aircraft_list
+dark_tiles: true   # or false for the light map
+```
+
+Map data © OpenStreetMap contributors; the credit is shown in the map corner.
+
 The repository root must contain `planesight-map.js`, or the file must be under `dist/`.
