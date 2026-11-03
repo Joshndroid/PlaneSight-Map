@@ -14,6 +14,7 @@
  *   dark_tiles: true                    # force dark/light basemap (default: follow HA theme)
  *   range_rings: true                   # draw range rings   (default true)
  *   range_ring_distances: [50,100,200]  # distances in nm   (default [50,100,150,200])
+ *   default_zoom: 9                     # starting zoom level (default 9)
  *   auto_fit: false                     # auto-zoom to all planes (default false)
  *   show_controls: false                # show Leaflet zoom controls (default false)
  */
@@ -102,6 +103,7 @@ async function loadLeaflet() {
 // Helpers
 // ---------------------------------------------------------------------------
 
+const DEFAULT_ZOOM  = 9; // ~60 nm top-to-bottom on a 450 px card
 const R_NM          = 3440.065;
 const FEET_TO_METRES = 0.3048;
 const KNOTS_TO_KMH   = 1.852;
@@ -393,12 +395,17 @@ class PlaneSightMapCard extends HTMLElement {
     return this._isValidCoordinate(lat, lon) ? { lat, lon } : null;
   }
 
+  _defaultZoom() {
+    const z = Number(this._config.default_zoom);
+    return Number.isFinite(z) && z > 0 ? z : DEFAULT_ZOOM;
+  }
+
   _setHomeDefaultView() {
     if (!this._map || this._receiverLat != null || this._homeDefaultApplied) return;
 
     const home = this._homeLocation();
     if (home) {
-      this._map.setView([home.lat, home.lon], this._config.default_zoom || 8);
+      this._map.setView([home.lat, home.lon], this._defaultZoom());
       this._homeDefaultApplied = true;
     }
   }
@@ -465,7 +472,7 @@ class PlaneSightMapCard extends HTMLElement {
           this._receiverIsHomeFallback = false;
           this._placeReceiverMarker();
           this._addRangeRings();
-          this._map.setView([rLat, rLon], this._config.default_zoom || 8);
+          this._map.setView([rLat, rLon], this._defaultZoom());
         }
         this._setHomeReceiverFallback();
         this._updatePlanes(aircraft.map((ac) => this._enrichAircraft(ac)));
@@ -548,7 +555,7 @@ class PlaneSightMapCard extends HTMLElement {
       if (this._isValidCoordinate(this._receiverLat, this._receiverLon)) {
         this._map.setView(
           [this._receiverLat, this._receiverLon],
-          this._config.default_zoom || 8
+          this._defaultZoom()
         );
         this._placeReceiverMarker();
         this._addRangeRings();
@@ -771,7 +778,7 @@ class PlaneSightMapCard extends HTMLElement {
         : null
     );
     if (!center) return;
-    this._map.setView([center.lat, center.lon], this._config.default_zoom || 8, {
+    this._map.setView([center.lat, center.lon], this._defaultZoom(), {
       animate: true,
     });
   }
@@ -1353,7 +1360,7 @@ class PlaneSightMapCard extends HTMLElement {
               this._receiverLat = rLat;
               this._receiverLon = rLon;
               this._receiverIsHomeFallback = false;
-              this._map.setView([rLat, rLon], this._config.default_zoom || 8);
+              this._map.setView([rLat, rLon], this._defaultZoom());
               this._placeReceiverMarker();
               this._addRangeRings();
             }

@@ -31,7 +31,7 @@ registrations and hex codes can otherwise return stale fixed-wing photos.
 
 The map starts centered on Home Assistant's configured home location, then
 recenters on the ADS-B receiver location if the PlaneSight sensor or receiver
-feed provides one. Set `default_zoom` to override the initial zoom level.
+feed provides one. The default zoom is 9; set `default_zoom` to override it (lower is further out).
 Aircraft markers use different silhouettes for common type-code families such
 as single-prop aircraft, twin-props, helicopters, jets, and larger airliners.
 
