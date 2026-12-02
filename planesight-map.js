@@ -819,7 +819,8 @@ class PlaneSightMapCard extends HTMLElement {
 
   _photoIdentity(ac) {
     const rawHex = ac?.hex || "";
-    const hex = rawHex.replace(/^~/, "").toUpperCase();
+    // "~" = non-ICAO (TIS-B/anonymous) address: not a real airframe, so a photo lookup would hit an unrelated aircraft
+    const hex = rawHex.startsWith("~") ? "" : rawHex.toUpperCase();
     const reg = String(ac?.r || ac?.registration || "").trim().toUpperCase();
     const type = String(ac?.t || ac?.aircraft_type || ac?.aircraftType || "").trim().toUpperCase();
     const validHex = /^[0-9A-F]{6}$/.test(hex) ? hex : "";
@@ -837,7 +838,8 @@ class PlaneSightMapCard extends HTMLElement {
 
   _photoIdentityFromDataset(dataset) {
     const rawHex = dataset.hex || "";
-    const hex = rawHex.replace(/^~/, "").toUpperCase();
+    // "~" = non-ICAO (TIS-B/anonymous) address: not a real airframe, so a photo lookup would hit an unrelated aircraft
+    const hex = rawHex.startsWith("~") ? "" : rawHex.toUpperCase();
     const reg = String(dataset.reg || "").trim().toUpperCase();
     const type = String(dataset.aircraftType || "").trim().toUpperCase();
     const validHex = /^[0-9A-F]{6}$/.test(hex) ? hex : "";
